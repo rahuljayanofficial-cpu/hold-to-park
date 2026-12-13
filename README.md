@@ -2,6 +2,8 @@
 
 **Park your car from your phone: it moves only while your finger holds the button, and nothing on the network side can keep it moving.** This repository is the car side, running on QNX 8.0.
 
+Demo video: (YouTube link to be added)
+
 ## The problem
 
 More and more cars can be moved from a phone while the owner stands outside, for example into a garage too narrow to open the doors. If the phone link lags or the app freezes, the car can keep rolling. In January 2025, US regulators opened an investigation into 2.6 million cars after phone-controlled moves hit posts and parked cars. They noted that users had too little time to stop the car by releasing the app button.
@@ -76,17 +78,29 @@ The times below are our own software's, measured under emulation.
 | 13 | hold until parked | parked at 5,002 mm, standing at 5,046 mm |
 | all | unwanted motion | every CREEP the car received came within 300 ms of a valid grant |
 
-## Build (QNX SDP 8.0, qcc 12.2.0)
+## Build (QNX SDP 8.0.0, qcc 12.2.0)
 
-In the SDP environment (`source qnxsdp-env.sh`, or `qnxsdp-env.bat` on Windows):
+Toolchain: QNX Software Development Platform 8.0.0, using `qcc` 12.2.0 with the `gcc_ntox86_64` variant. It links against the SDP's `libsocket` and OpenSSL `libcrypto`. In the SDP environment (`source qnxsdp-env.sh`, or `qnxsdp-env.bat` on Windows):
 
     make
 
-This builds `out/htp-car`, `htp-supervisor`, `htp-verifier`, `htp-gateway`, `htp-keeper` and `htp-attack` for x86_64 QNX 8.0.
+This builds `out/htp-car`, `htp-supervisor`, `htp-verifier`, `htp-gateway`, `htp-keeper` and `htp-attack` for x86_64 QNX 8.0. The build output is not committed.
 
 ## Run on a QNX 8.0 target in QEMU
 
-The target is a QNX 8.0 x86_64 image made with `mkqnximage --type=qemu`, booted in QEMU with user networking. It forwards ssh (here, host 9140 to guest 22) and the gateway (host 4140 to guest 4140). The image must have a user with uid 1001.
+**The image.** The target is QNX 8.0.0 x86_64, made with the SDP's image tool:
+
+    mkqnximage --type=qemu --arch=x86_64 --ram=512M --ssh-ident=<your public key> --sshd-pregen=no --clean --build
+
+Its stock users include uid 1001, which the gateway runs as.
+
+**Booting it.** We ran it in QEMU 11.1.0 (plain TCG emulation, 2 CPUs, 512 MB) with user networking. It forwards ssh (host 9140 to guest 22) and the gateway (host 4140 to guest 4140):
+
+    qemu-system-x86_64 -accel tcg -cpu max -smp 2 -m 512 -display none -serial file:serial.log \
+      -drive file=disk-qemu,format=raw,if=ide -netdev user,id=n0,hostfwd=tcp::9140-:22,hostfwd=tcp::4140-:4140 \
+      -device virtio-net-pci,netdev=n0 -object rng-builtin,id=rng0 -device virtio-rng-pci,rng=rng0
+
+**Running Hold to Park:**
 
     python scripts/keygen.py ../htp_key.hex           # the pairing key, outside the repository
     export HTP_SSH_PORT=9140 HTP_SSH_KEY=<ssh identity> HTP_KNOWN_HOSTS=<known_hosts file> HTP_KEYFILE=../htp_key.hex
@@ -96,6 +110,15 @@ The target is a QNX 8.0 x86_64 image made with `mkqnximage --type=qemu`, booted 
     sh scripts/target.sh logs run1 && python scripts/check_run.py run1
 
 The phone page: open `http://127.0.0.1:4140/#k=<the key in hex>` and hold the button. `node scripts/page_check.mjs ../htp_key.hex run1` does the same in headless Microsoft Edge (it needs `npm install playwright-core`).
+
+For a live demonstration, `python scripts/bench.py` serves a small test bench on port 4141. Each request starts one fault or attack while you hold the button on the page:
+- `/forge`: forged notes;
+- `/flood`: eight fake phones;
+- `/kill-gateway`;
+- `/kill-supervisor` and `/restart-supervisor`;
+- `/reset`: the car back to the start line.
+
+The demo video was filmed this way.
 
 ## Layout
 
@@ -108,7 +131,8 @@ The phone page: open `http://127.0.0.1:4140/#k=<the key in hex>` and hold the bu
   - `phone.py`: the phone as a script;
   - `scenario.py`: the 13 steps;
   - `check_run.py`: the log checker;
-  - `page_check.mjs`: the browser check.
+  - `page_check.mjs`: the browser check;
+  - `bench.py`: the live test bench.
 
 ## Limits
 
