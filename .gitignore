@@ -1,0 +1,19 @@
+node_modules/
+.venv/
+__pycache__/
+.env
+.env.*
+!.env.example
+# build output: QNX binaries are rebuilt from source, never committed
+out/
+# QNX SDP, QEMU and target images never go into this repository
+_qnx/
+output/
+disk*
+*.ifs
+*.sym
+serial.log
+# run logs and keys stay outside the repository
+*.log
+*.hex
+*.key
