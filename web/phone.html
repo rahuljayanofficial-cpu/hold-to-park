@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hold to Park</title>
+<style>
+  :root { --bg:#0f1115; --panel:#181b21; --line:#2a2f38; --text:#e8eaee; --dim:#9aa3af;
+          --go:#2fbf71; --stop:#e5484d; --wait:#f5a524; --info:#4c8dff; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.4 system-ui, "Segoe UI", sans-serif;
+         display:flex; gap:28px; padding:28px; align-items:flex-start; justify-content:center; min-height:100vh; }
+  .phone { width:340px; background:var(--panel); border:1px solid var(--line); border-radius:36px;
+           padding:26px 22px 30px; display:flex; flex-direction:column; align-items:center; gap:18px; }
+  .phone h1 { font-size:20px; margin:0; letter-spacing:.3px; }
+  .status { min-height:48px; text-align:center; font-size:17px; font-weight:600; }
+  .status small { display:block; font-weight:400; color:var(--dim); font-size:13px; }
+  #hold { width:210px; height:210px; border-radius:50%; border:6px solid var(--line); background:#20242c;
+          color:var(--text); font:700 20px system-ui, sans-serif; letter-spacing:1px; cursor:pointer;
+          touch-action:none; user-select:none; transition:background .1s, border-color .1s; }
+  #hold.held { background:#1f3a2c; border-color:var(--go); }
+  #hold.held.stopped { background:#3b2f17; border-color:var(--wait); }
+  #hold:disabled { opacity:.4; cursor:not-allowed; }
+  .mini { width:100%; display:grid; grid-template-columns:1fr auto; gap:4px 10px; font-size:13px; color:var(--dim); }
+  .mini b { color:var(--text); font-weight:600; text-align:right; }
+  .car { flex:1; max-width:960px; display:flex; flex-direction:column; gap:16px; }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:16px; padding:18px 20px; }
+  .card h2 { margin:0 0 10px; font-size:15px; color:var(--dim); font-weight:600; letter-spacing:.2px; }
+  canvas { width:100%; height:auto; display:block; }
+  .row { display:flex; gap:16px; }
+  .row .card { flex:1; }
+  .kv { display:grid; grid-template-columns:1fr auto; gap:6px 12px; font-size:14px; }
+  .kv span { color:var(--dim); }
+  .kv b { font-weight:600; text-align:right; font-variant-numeric:tabular-nums; }
+  .badge { display:inline-block; padding:3px 10px; border-radius:999px; font-weight:700; font-size:13px; color:#0f1115; }
+  .note { color:var(--dim); font-size:12px; }
+</style>
+</head>
+<body>
+<section class="phone" aria-label="Phone">
+  <h1>Hold to Park</h1>
+  <div class="status" id="status">Connecting&hellip;</div>
+  <button id="hold" disabled>HOLD</button>
+  <div class="mini">
+    <span>Tokens sent</span><b id="sent">0</b>
+    <span>Accepted by the car</span><b id="acc">0</b>
+    <span>Last answer</span><b id="last">-</b>
+  </div>
+  <div class="note">Keep holding to move. Let go and the car brakes.</div>
+</section>
+
+<section class="car">
+  <div class="card">
+    <h2>The car, seen from above (state published by the car on QNX)</h2>
+    <canvas id="view" width="940" height="300"></canvas>
+  </div>
+  <div class="row">
+    <div class="card">
+      <h2>Supervisor</h2>
+      <div class="kv">
+        <span>Mode</span><b><span class="badge" id="mode">-</span></b>
+        <span>Motion left in this grant</span><b id="grant">-</b>
+        <span>Speed</span><b id="speed">-</b>
+        <span>Clear distance ahead</span><b id="gap">-</b>
+        <span>Last event</span><b id="event">-</b>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Stops (from the supervisor's log)</h2>
+      <div class="kv">
+        <span>Brakes / stops</span><b id="brakes">-</b>
+        <span>Brake time margin to 300 ms</span><b id="margin">-</b>
+        <span>Brake to standstill</span><b id="b2s">-</b>
+        <span>Distance while stopping</span><b id="dist">-</b>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Tokens the car refused</h2>
+      <div class="kv">
+        <span>Forged</span><b id="forged">0</b>
+        <span>Replayed</span><b id="replay">0</b>
+        <span>Out of order</span><b id="order">0</b>
+        <span>Stale or unknown</span><b id="stale">0</b>
+      </div>
+    </div>
+  </div>
+</section>
+
+<script>
+"use strict";
+const PERIOD = 80;                     // one token every 80 ms while the button is held
+const $ = id => document.getElementById(id);
+const hex = b => Array.from(b, x => x.toString(16).padStart(2, "0")).join("");
+const unhex = s => new Uint8Array(s.match(/../g).map(h => parseInt(h, 16)));
+let key = null, holding = false, sent = 0, acc = 0, seq = Date.now() * 1000, state = null;
+
+async function pair() {
+  // the pairing key travels in the URL fragment, which the browser never sends to the car's gateway
+  const k = new URLSearchParams(location.hash.slice(1)).get("k");
+  if (!k || !/^[0-9a-f]{64}$/i.test(k)) { $("status").innerHTML = "Not paired<small>open the pairing link</small>"; return; }
+  key = await crypto.subtle.importKey("raw", unhex(k), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  $("hold").disabled = false;
+}
+
+async function token() {
+  const c = await (await fetch("/c", { cache: "no-store" })).json();         // a fresh nonce from the car
+  const msg = new Uint8Array(32), dv = new DataView(msg.buffer);
+  msg.set([72, 84, 80, 49]);                                                // "HTP1"
+  dv.setBigUint64(4, BigInt(++seq), true);
+  dv.setUint32(12, c.id, true);
+  msg.set(unhex(c.nonce), 16);
+  const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, msg));
+  const r = await (await fetch("/t", { method: "POST", body: `${seq},${c.id},${hex(mac)}`,
+                                       headers: { "Content-Type": "text/plain" } })).json();
+  sent++; if (r.ok) acc++;
+  $("sent").textContent = sent; $("acc").textContent = acc; $("last").textContent = r.why;
+}
+
+async function holdLoop() {
+  while (holding) {
+    const t0 = performance.now();
+    try { await token(); } catch (e) { $("last").textContent = "no link"; }
+    const wait = PERIOD - (performance.now() - t0);
+    if (wait > 0) await new Promise(r => setTimeout(r, wait));
+  }
+}
+
+function press(e) { if (!key || holding) return; e.preventDefault(); holding = true; $("hold").classList.add("held"); holdLoop(); }
+function release() { holding = false; $("hold").classList.remove("held", "stopped"); }
+const b = $("hold");
+b.addEventListener("pointerdown", press);
+["pointerup", "pointercancel", "pointerleave", "lostpointercapture"].forEach(t => b.addEventListener(t, release));
+window.addEventListener("blur", release);
+document.addEventListener("visibilitychange", () => { if (document.hidden) release(); });
+
+function draw(s) {
+  const cv = $("view"), g = cv.getContext("2d"), W = cv.width, H = cv.height;
+  const m0 = -4.9, m1 = 6.1, px = W / (m1 - m0), X = m => (m - m0) * px;
+  g.clearRect(0, 0, W, H);
+  const top = 60, bot = H - 60, wall = s.wall_mm / 1000, park = s.park_mm / 1000;
+  g.fillStyle = "#14171c"; g.fillRect(X(0), top - 20, X(wall) - X(0), bot - top + 40);          // garage floor
+  g.strokeStyle = "#5b6472"; g.lineWidth = 6;
+  g.beginPath(); g.moveTo(X(0), top - 20); g.lineTo(X(wall), top - 20); g.lineTo(X(wall), bot + 20);
+  g.lineTo(X(0), bot + 20); g.stroke();                                                           // walls, door open on the left
+  g.setLineDash([10, 8]); g.strokeStyle = "#4c8dff"; g.lineWidth = 2;
+  g.strokeRect(X(park - 4.5), top - 4, X(park) - X(park - 4.5), bot - top + 8); g.setLineDash([]); // the parking bay
+  g.fillStyle = "#4c8dff"; g.font = "13px system-ui"; g.fillText("parking spot", X(park - 4.5) + 6, top + 12);
+  g.fillStyle = "#9aa3af"; g.fillText("garage door", X(0) + 6, bot + 40); g.fillText("wall", X(wall) - 34, top - 28);
+  if (s.box >= 0) { const bx = s.box / 1000; g.fillStyle = "#f5a524"; g.fillRect(X(bx), H / 2 - 22, 0.45 * px, 44);
+                    g.fillStyle = "#0f1115"; g.font = "bold 12px system-ui"; g.fillText("box", X(bx) + 6, H / 2 + 4); }
+  const x = s.x / 1000, moving = s.v > 0;
+  const col = s.state === "CREEP" ? "#2fbf71" : s.state === "PARKED" ? "#4c8dff" : moving ? "#e5484d" : "#c9ced6";
+  g.fillStyle = col; g.beginPath(); g.roundRect(X(x - 4.5), top + 10, 4.5 * px, bot - top - 20, 18); g.fill();
+  g.fillStyle = "#0f1115"; g.fillRect(X(x - 1.2), top + 24, 0.5 * px, bot - top - 48);           // windscreen
+  g.fillStyle = "#e8eaee"; g.font = "bold 14px system-ui"; g.fillText(`${(s.v / 1000).toFixed(2)} m/s`, X(x - 4.3), H / 2 + 5);
+  const gl = Math.max(0, Math.min(280, s.grant_left)) / 280;                                      // the grant, shrinking
+  g.fillStyle = "#2a2f38"; g.fillRect(20, H - 22, 280, 10);
+  g.fillStyle = s.grant_left > 0 ? "#2fbf71" : "#e5484d"; g.fillRect(20, H - 22, 280 * gl, 10);
+  g.fillStyle = "#9aa3af"; g.font = "12px system-ui"; g.fillText(`motion granted: ${s.grant_left} ms`, 310, H - 13);
+}
+
+function show(s) {
+  state = s; draw(s);
+  const colors = { CREEP: "#2fbf71", LATCHED: "#e5484d", BLOCKED: "#f5a524", PARKED: "#4c8dff", IDLE: "#5b6472" };
+  const words = { CREEP: "creeping", LATCHED: "braking", BLOCKED: "blocked", PARKED: "parked", IDLE: "stopped" };
+  $("mode").textContent = words[s.state] || s.state; $("mode").style.background = colors[s.state] || "#5b6472";
+  $("grant").textContent = `${s.grant_left} ms`; $("speed").textContent = `${(s.v / 1000).toFixed(2)} m/s`;
+  $("gap").textContent = `${(s.gap / 1000).toFixed(2)} m`; $("event").textContent = s.event;
+  $("brakes").textContent = `${s.brakes} / ${s.stops}`;
+  $("margin").textContent = s.brakes ? `${s.margin.toFixed(1)} ms` : "-";
+  $("b2s").textContent = s.stops ? `${s.brake_to_stop.toFixed(0)} ms` : "-";
+  $("dist").textContent = s.stops ? `${s.stop_dist} mm` : "-";
+  $("forged").textContent = s.forged; $("replay").textContent = s.replay; $("order").textContent = s.out_of_order;
+  $("stale").textContent = s.stale + s.unknown;
+  let st;
+  if (s.state === "PARKED") st = "Parked<small>you can let go</small>";
+  else if (s.state === "BLOCKED") st = "Stopped: something ahead<small>the car will not move into it</small>";
+  else if (holding && s.state === "CREEP") st = "Moving<small>let go to stop</small>";
+  else if (holding) st = "Holding&hellip;<small>the car moves once it has a valid token</small>";
+  else if (s.v > 0) st = "Braking";
+  else st = "Ready<small>press and hold</small>";
+  $("status").innerHTML = st;
+  $("hold").classList.toggle("stopped", holding && s.state !== "CREEP");
+}
+
+async function poll() {
+  try { const r = await fetch("/state", { cache: "no-store" }); if (r.ok) show(await r.json()); }
+  catch (e) { $("status").innerHTML = "No link to the car"; }
+  setTimeout(poll, 100);
+}
+pair(); poll();
+</script>
+</body>
+</html>

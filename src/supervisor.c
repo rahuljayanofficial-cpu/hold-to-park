@@ -1,20 +1,21 @@
 /* htp-supervisor: the safety function.
  * The car may creep only inside a grant: a verified hold-token grants motion until 300 ms after the car
- * issued the nonce that token answers. The control thread brakes the moment a grant runs out, for
- * anything in the way, and at the parking spot. It waits on a private channel that only its own timers
- * and its own grant thread can reach, so nothing outside this process can delay or wake it.
+ * issued the nonce that token answers. The control thread sends the brake command one tick (20 ms) before
+ * a grant ends, brakes for anything in the way and at the parking spot, and after any brake waits for
+ * standstill before it lets the car move again. It waits on a private channel that only its own timers
+ * and its own grant thread can reach, and it arms the grant-expiry timer itself on every wake-up, so no
+ * other thread's delay can postpone a brake.
  * Copyright (c) 2026 the Hold to Park authors. MIT licence, see LICENSE. */
 #include "htp.h"
 
 enum { P_TICK = _PULSE_CODE_MINAVAIL, P_EXPIRE, P_GRANT };
-enum { S_IDLE, S_CREEP, S_LAPSED, S_LATCHED, S_PARKED, S_BLOCKED };
-static const char *state_name[] = {"IDLE", "CREEP", "LAPSED", "LATCHED", "PARKED", "BLOCKED"};
+enum { S_IDLE, S_CREEP, S_LATCHED, S_PARKED, S_BLOCKED };
+static const char *state_name[] = {"IDLE", "CREEP", "LATCHED", "PARKED", "BLOCKED"};
 
-static _Atomic uint64_t g_grant_end;  /* CLOCK_MONOTONIC ns; motion allowed until (g_grant_end - lead) */
+static _Atomic uint64_t g_grant_end; /* CLOCK_MONOTONIC ns; motion allowed until (g_grant_end - lead) */
 static _Atomic uint64_t g_last_issue, g_last_arrival, g_last_seq;
 static _Atomic unsigned g_grants;
 static int g_ctl_coid = -1;
-static timer_t g_expire;
 static htp_ring_t g_ring_ctl, g_ring_grant;
 static htp_logger_t g_lg;
 
@@ -26,7 +27,7 @@ typedef union {
 } grant_msg_t;
 
 /* The grant thread: receives grants from the verifier, at the verifier's priority (QNX priority
- * inheritance), and only ever moves the grant's end and re-arms the expiry timer. */
+ * inheritance), and only ever moves the grant's end forward and wakes the control thread. */
 static void *grant_main(void *arg)
 {
     (void)arg;
@@ -65,13 +66,16 @@ static void *grant_main(void *arg)
             MsgError(rcvid, EINVAL);
             continue;
         }
-        /* only the verifier may grant: the first htp-verifier to connect */
-        if (ver_scoid == -1 && htp_exe_is(info.pid, "htp-verifier")) {
+        /* only the verifier may grant: the first root htp-verifier to connect */
+        uid_t euid = (uid_t)-1;
+        if (ver_scoid == -1 && htp_client_is(info.scoid, info.pid, "htp-verifier", &euid)) {
             ver_scoid = info.scoid;
             htp_log(&g_ring_grant, "VERIFIER attached pid=%d", info.pid);
         }
         if (info.scoid != ver_scoid) {
-            htp_log(&g_ring_grant, "REFUSED grant from pid=%d", info.pid);
+            if (euid == (uid_t)-1)
+                htp_client_is(info.scoid, info.pid, "htp-verifier", &euid);
+            htp_log(&g_ring_grant, "REFUSED grant from pid=%d uid=%d", info.pid, (int)euid);
             MsgError(rcvid, EPERM);
             continue;
         }
@@ -81,16 +85,15 @@ static void *grant_main(void *arg)
             end = now + HTP_GRANT_MS * HTP_MS;
         uint64_t old = atomic_load(&g_grant_end);
         if (end > old && end > now + HTP_BRAKE_LEAD_MS * HTP_MS) {
+            /* log first: the control thread acts on the pulse at once, and the log must show the grant first */
+            htp_log(&g_ring_grant, "GRANT seq=%llu nonce_age_ms=%.1f grant_left_ms=%.1f",
+                    (unsigned long long)m.g.seq, htp_ms(now - m.g.issue_ns), htp_ms(end - now));
             atomic_store(&g_last_issue, m.g.issue_ns);
             atomic_store(&g_last_arrival, now);
             atomic_store(&g_last_seq, m.g.seq);
             atomic_store(&g_grant_end, end);
             atomic_fetch_add(&g_grants, 1);
-            struct itimerspec its = htp_its(end - HTP_BRAKE_LEAD_MS * HTP_MS, 0);
-            timer_settime(g_expire, TIMER_ABSTIME, &its, NULL);
             MsgSendPulse(g_ctl_coid, HTP_PRIO_SUP, P_GRANT, 0);
-            htp_log(&g_ring_grant, "GRANT seq=%llu nonce_age_ms=%.1f grant_left_ms=%.1f",
-                    (unsigned long long)m.g.seq, htp_ms(now - m.g.issue_ns), htp_ms(end - now));
         } else {
             htp_log(&g_ring_grant, "GRANT-IGNORED seq=%llu (adds no time)", (unsigned long long)m.g.seq);
         }
@@ -110,8 +113,9 @@ int main(void)
     g_lg.rings[0] = &g_ring_ctl;
     g_lg.rings[1] = &g_ring_grant;
     g_lg.n = 2;
-    if (htp_logger_start(&g_lg, HTP_DIR "/supervisor.log") != 0) {
-        perror("log");
+    htp_sup_pub_t *pub = htp_shm(HTP_SHM_SUP, sizeof(htp_sup_pub_t), 1);
+    if (!pub || htp_logger_start(&g_lg, HTP_DIR "/supervisor.log") != 0) {
+        perror("supervisor: shm/log");
         return 1;
     }
     /* the control channel is private: no other process can connect to it */
@@ -120,9 +124,9 @@ int main(void)
     struct sigevent ev_tick, ev_exp;
     SIGEV_PULSE_INIT(&ev_tick, g_ctl_coid, HTP_PRIO_SUP, P_TICK, 0);
     SIGEV_PULSE_INIT(&ev_exp, g_ctl_coid, HTP_PRIO_SUP, P_EXPIRE, 0);
-    timer_t tick;
+    timer_t tick, expire;
     if (g_ctl_coid == -1 || timer_create(CLOCK_MONOTONIC, &ev_tick, &tick) == -1 ||
-        timer_create(CLOCK_MONOTONIC, &ev_exp, &g_expire) == -1) {
+        timer_create(CLOCK_MONOTONIC, &ev_exp, &expire) == -1) {
         perror("control channel/timers");
         return 1;
     }
@@ -137,14 +141,17 @@ int main(void)
     pthread_create(&th, NULL, grant_main, NULL);
 
     htp_car_state_t car_st = {0, 0, HTP_WALL_MM, 0};
-    int state = S_IDLE, mode = HTP_MODE_BRAKE, car_ok = 1;
-    uint64_t lapse_at = 0, brake_at = 0, brake_issue = 0, brake_arrival = 0;
-    unsigned brakes = 0;
+    int state = S_IDLE, mode = HTP_MODE_BRAKE, car_ok = 1, braking = 0;
+    uint64_t armed_end = 0, brake_at = 0, brake_issue = 0, brake_arrival = 0, brake_seq = 0;
+    int32_t brake_x = 0, stop_dist = 0;
+    unsigned brakes = 0, stops = 0;
+    float margin = 0, brake_to_stop = 0;
+    char event[96] = "ready";
     send_cmd(car, HTP_MODE_BRAKE, &car_st);
     struct itimerspec its = htp_its(HTP_SUP_TICK_MS * HTP_MS, HTP_SUP_TICK_MS * HTP_MS);
     timer_settime(tick, 0, &its, NULL);
-    htp_log(&g_ring_ctl, "SUPERVISOR up grant_ms=%u brake_lead_ms=%u grace_ms=%u tick_ms=%u prio=%d",
-            HTP_GRANT_MS, HTP_BRAKE_LEAD_MS, HTP_GRACE_MS, HTP_SUP_TICK_MS, HTP_PRIO_SUP);
+    htp_log(&g_ring_ctl, "SUPERVISOR up grant_ms=%u brake_lead_ms=%u tick_ms=%u prio=%d", HTP_GRANT_MS,
+            HTP_BRAKE_LEAD_MS, HTP_SUP_TICK_MS, HTP_PRIO_SUP);
 
     for (;;) {
         struct _pulse p;
@@ -155,49 +162,69 @@ int main(void)
         int granted = ge > now + HTP_BRAKE_LEAD_MS * HTP_MS;
         int prev = state;
 
-        /* 1. the grant ran out while creeping: brake now */
+        /* 0. this thread arms the expiry timer itself, for the newest grant end it has seen */
+        if (ge != armed_end) {
+            struct itimerspec e = htp_its(ge - HTP_BRAKE_LEAD_MS * HTP_MS, 0);
+            timer_settime(expire, TIMER_ABSTIME, &e, NULL);
+            armed_end = ge;
+        }
+        /* 1. the grant ran out while creeping: brake now, and stand still before moving again */
         if (state == S_CREEP && !granted) {
-            state = S_LAPSED;
-            lapse_at = brake_at = now;
+            state = S_LATCHED;
             brake_issue = atomic_load(&g_last_issue);
             brake_arrival = atomic_load(&g_last_arrival);
+            brake_seq = atomic_load(&g_last_seq);
             send_cmd(car, HTP_MODE_BRAKE, &car_st);
             mode = HTP_MODE_BRAKE;
+            brake_at = now;
+            brake_x = car_st.x_mm;
+            braking = 1;
             brakes++;
+            /* signed: a supervisor that was frozen finds its grant long over and says so honestly */
+            double mg = htp_ms(brake_issue) + HTP_GRANT_MS - htp_ms(now);
+            int moving = car_st.v_mms > 0;
+            if (moving) /* the page shows the margin of brakes that stopped a moving car */
+                margin = (float)mg;
             htp_log(&g_ring_ctl,
-                    "BRAKE reason=grant-expired n=%u last_seq=%llu issue_to_brake_ms=%.1f arrival_to_brake_ms=%.1f v_mms=%d x_mm=%d",
-                    brakes, (unsigned long long)atomic_load(&g_last_seq), htp_ms(now - brake_issue),
-                    htp_ms(now - brake_arrival), car_st.v_mms, car_st.x_mm);
+                    "BRAKE reason=grant-expired n=%u last_seq=%llu issue_to_brake_ms=%.1f arrival_to_brake_ms=%.1f "
+                    "margin_ms=%.1f moving=%d v_mms=%d x_mm=%d",
+                    brakes, (unsigned long long)brake_seq, htp_ms(now - brake_issue), htp_ms(now - brake_arrival),
+                    mg, moving, car_st.v_mms, car_st.x_mm);
+            snprintf(event, sizeof event, "brake: no valid token (%.0f ms after the last one)",
+                     htp_ms(now - brake_arrival));
         }
-        /* 2. may the car move (again)? */
-        if (granted && (state == S_IDLE || state == S_LAPSED || state == S_LATCHED)) {
-            if (state == S_LAPSED && car_st.v_mms > 0) {
-                state = S_CREEP;
-                htp_log(&g_ring_ctl, "RESUME bridged_lapse_ms=%.1f", htp_ms(now - lapse_at));
-            } else if (car_st.v_mms == 0) {
-                state = S_CREEP;
-                htp_log(&g_ring_ctl, "CREEP start x_mm=%d", car_st.x_mm);
-            }
+        /* 2. may the car move? only inside a grant, and only from standstill after a brake */
+        if (granted && state == S_IDLE && car_st.v_mms == 0) {
+            state = S_CREEP;
+            htp_log(&g_ring_ctl, "CREEP start x_mm=%d", car_st.x_mm);
+            snprintf(event, sizeof event, "creeping");
         }
-        if (state == S_LAPSED && now - lapse_at > HTP_GRACE_MS * HTP_MS)
-            state = S_LATCHED; /* no valid token within the grace: stand still before moving again */
         /* 3. the car's own limits, whatever the grants say */
         if (state == S_CREEP && car_st.gap_mm <= HTP_STOP_GAP_MM) {
             state = S_BLOCKED;
             brake_at = now;
+            brake_x = car_st.x_mm;
+            brake_seq = atomic_load(&g_last_seq);
             brake_arrival = atomic_load(&g_last_arrival);
-            htp_log(&g_ring_ctl, "BRAKE reason=obstacle gap_mm=%d", car_st.gap_mm);
+            braking = 1;
+            htp_log(&g_ring_ctl, "BRAKE reason=obstacle gap_mm=%d x_mm=%d last_seq=%llu", car_st.gap_mm, car_st.x_mm,
+                    (unsigned long long)atomic_load(&g_last_seq));
+            snprintf(event, sizeof event, "brake: something %d mm ahead", car_st.gap_mm);
         }
         if (state == S_CREEP && car_st.x_mm >= HTP_PARK_MM) {
             state = S_PARKED;
             brake_at = now;
+            brake_x = car_st.x_mm;
+            brake_seq = atomic_load(&g_last_seq);
             brake_arrival = atomic_load(&g_last_arrival);
-            htp_log(&g_ring_ctl, "BRAKE reason=parked x_mm=%d", car_st.x_mm);
+            braking = 1;
+            htp_log(&g_ring_ctl, "BRAKE reason=parked x_mm=%d last_seq=%llu", car_st.x_mm,
+                    (unsigned long long)atomic_load(&g_last_seq));
+            snprintf(event, sizeof event, "parked");
         }
         /* 4. command the car on every tick (feeds its watchdog) and on every change */
         int want = state == S_CREEP ? HTP_MODE_CREEP : HTP_MODE_BRAKE;
         if (p.code == P_TICK || want != mode) {
-            int was_moving = car_st.v_mms > 0;
             if (send_cmd(car, want, &car_st) != 0) {
                 if (car_ok)
                     htp_log(&g_ring_ctl, "CAR unreachable errno=%d", errno);
@@ -208,16 +235,39 @@ int main(void)
             if (want != mode && want == HTP_MODE_CREEP)
                 htp_log(&g_ring_ctl, "CMD CREEP grant_left_ms=%.1f", htp_ms(ge - now));
             mode = want;
-            if (was_moving && car_st.v_mms == 0 && brake_at) {
-                htp_log(&g_ring_ctl, "STOPPED n=%u brake_to_stop_ms=%.1f arrival_to_stop_ms=%.1f x_mm=%d",
-                        brakes, htp_ms(htp_now_ns() - brake_at), htp_ms(htp_now_ns() - brake_arrival),
-                        car_st.x_mm);
-            }
         }
+        if (braking && car_st.v_mms == 0) {
+            uint64_t t = htp_now_ns();
+            braking = 0;
+            stops++;
+            brake_to_stop = (float)htp_ms(t - brake_at);
+            stop_dist = car_st.x_mm - brake_x;
+            htp_log(&g_ring_ctl,
+                    "STOPPED n=%u brake_to_stop_ms=%.1f stop_dist_mm=%d arrival_to_stop_ms=%.1f x_mm=%d last_seq=%llu",
+                    stops, brake_to_stop, stop_dist, htp_ms(t - brake_arrival), car_st.x_mm,
+                    (unsigned long long)brake_seq);
+        }
+        /* 5. leaving a stop: after a brake at standstill; after an obstacle once it is gone; after a reset */
         if (state == S_LATCHED && car_st.v_mms == 0)
+            state = S_IDLE;
+        if (state == S_BLOCKED && car_st.v_mms == 0 && car_st.gap_mm > HTP_STOP_GAP_MM + 100)
+            state = S_IDLE;
+        if (state == S_PARKED && car_st.v_mms == 0 && car_st.x_mm < HTP_PARK_MM - 100)
             state = S_IDLE;
         if (state != prev)
             htp_log(&g_ring_ctl, "STATE %s -> %s", state_name[prev], state_name[state]);
+
+        HTP_PUB_BEGIN(pub);
+        pub->state = state;
+        pub->grant_left_ms = granted ? (int32_t)htp_ms(ge - HTP_BRAKE_LEAD_MS * HTP_MS - now) : 0;
+        pub->grants = atomic_load(&g_grants);
+        pub->brakes = brakes;
+        pub->stops = stops;
+        pub->last_margin_ms = margin;
+        pub->last_brake_to_stop_ms = brake_to_stop;
+        pub->last_stop_dist_mm = stop_dist;
+        memcpy(pub->event, event, sizeof event);
+        HTP_PUB_END(pub);
     }
     return 0;
 }

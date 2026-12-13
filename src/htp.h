@@ -4,6 +4,7 @@
 #define HTP_H
 
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdarg.h>
@@ -16,16 +17,17 @@
 #include <unistd.h>
 #include <sys/dispatch.h>
 #include <sys/iomsg.h>
+#include <sys/mman.h>
 #include <sys/neutrino.h>
 
 /* ---- the rules ---- */
 #define HTP_GRANT_MS        300u /* a valid token grants motion until its nonce's issue time + 300 ms */
-#define HTP_BRAKE_LEAD_MS    10u /* the brake command leaves 10 ms before the grant ends */
-#define HTP_GRACE_MS         50u /* a lapse bridged by a valid token within 50 ms does not latch a full stop */
+#define HTP_BRAKE_LEAD_MS    20u /* the brake command leaves one control tick (20 ms) before the grant ends */
+#define HTP_TOKEN_PERIOD_MS  80u /* the phone sends a token every 80 ms: two lost tokens still bridge */
 #define HTP_SUP_TICK_MS      20u /* supervisor control period */
 #define HTP_CAR_TICK_MS      10u /* car physics period */
 #define HTP_CMD_TIMEOUT_MS   60u /* the car brakes by itself when commands stop for this long */
-#define HTP_NONCE_SLOTS      16
+#define HTP_NONCE_SLOTS      64
 #define HTP_NONCE_LEN        16
 #define HTP_MAC_LEN          32
 #define HTP_KEY_LEN          32
@@ -50,7 +52,12 @@
 #define HTP_NAME_CAR "htp_car"
 #define HTP_NAME_SUP "htp_supervisor"
 #define HTP_NAME_VER "htp_verifier"
-#define HTP_DIR      "/tmp/htp"
+#define HTP_DIR      "/tmp/htp"      /* root only (0700): key, logs, the test bench's world files */
+#define HTP_GW_DIR   "/tmp/htp-gw"   /* the gateway's program, page and fault file (root-owned, read-only to it) */
+#define HTP_GW_UID   1001            /* the gateway runs as this user, never as root */
+#define HTP_SHM_CAR  "/htp_car"      /* published state, written by its owner, read-only to the gateway */
+#define HTP_SHM_SUP  "/htp_sup"
+#define HTP_SHM_VER  "/htp_ver"
 
 /* ---- messages (types above the QNX I/O message range) ---- */
 enum {
@@ -72,6 +79,68 @@ typedef struct { uint16_t type, pad; } htp_nonce_req_t;
 typedef struct { uint32_t id; uint8_t nonce[HTP_NONCE_LEN]; } htp_nonce_rep_t;
 typedef struct { uint16_t type, pad; uint32_t nonce_id; uint64_t seq; uint8_t mac[HTP_MAC_LEN]; } htp_token_t;
 typedef struct { int32_t ok; char why[28]; } htp_token_rep_t;
+
+/* ---- published state (seqlock: odd sequence = being written) ---- */
+typedef struct {
+    _Atomic uint32_t seq;
+    int32_t x_mm, v_mms, gap_mm, box_mm;
+    uint32_t flags, standstills;
+} htp_car_pub_t;
+
+typedef struct {
+    _Atomic uint32_t seq;
+    int32_t state, grant_left_ms, last_stop_dist_mm;
+    uint32_t grants, brakes, stops;
+    float last_margin_ms, last_brake_to_stop_ms;
+    char event[96];
+} htp_sup_pub_t;
+
+enum { HTP_V_GRANTED, HTP_V_FORGED, HTP_V_REPLAY, HTP_V_ORDER, HTP_V_STALE, HTP_V_UNKNOWN, HTP_V_MALFORMED,
+       HTP_V_NOSUP, HTP_V_N };
+typedef struct {
+    _Atomic uint32_t seq;
+    uint32_t count[HTP_V_N];
+} htp_ver_pub_t;
+
+#define HTP_PUB_BEGIN(p) do { atomic_fetch_add_explicit(&(p)->seq, 1, memory_order_relaxed); \
+                              atomic_thread_fence(memory_order_release); } while (0)
+#define HTP_PUB_END(p)   do { atomic_thread_fence(memory_order_release); \
+                              atomic_fetch_add_explicit(&(p)->seq, 1, memory_order_relaxed); } while (0)
+
+/* map a published-state object: the owner creates it read-write (mode 0644), others map it read-only */
+static inline void *htp_shm(const char *name, size_t size, int owner)
+{
+    int fd = shm_open(name, owner ? O_RDWR | O_CREAT : O_RDONLY, 0644);
+    if (fd == -1)
+        return NULL;
+    if (owner && ftruncate(fd, (off_t)size) == -1) {
+        close(fd);
+        return NULL;
+    }
+    void *p = mmap(NULL, size, owner ? PROT_READ | PROT_WRITE : PROT_READ, MAP_SHARED, fd, 0);
+    close(fd);
+    if (p == MAP_FAILED)
+        return NULL;
+    if (owner) /* a restarted owner starts the sequence afresh (a killed one may have left it odd) */
+        atomic_store((_Atomic uint32_t *)p, 0);
+    return p;
+}
+
+/* read a consistent copy of a published-state object */
+static inline int htp_pub_read(const void *src, void *dst, size_t n)
+{
+    const _Atomic uint32_t *s = src;
+    for (int i = 0; i < 1000; i++) {
+        uint32_t a = atomic_load_explicit(s, memory_order_acquire);
+        if (a & 1)
+            continue;
+        memcpy(dst, src, n);
+        atomic_thread_fence(memory_order_acquire);
+        if (atomic_load_explicit(s, memory_order_relaxed) == a)
+            return 0;
+    }
+    return -1;
+}
 
 /* ---- time and priority ---- */
 static inline uint64_t htp_now_ns(void)
@@ -117,6 +186,17 @@ static inline int htp_exe_is(pid_t pid, const char *name)
         *nl = 0;
     char *b = strrchr(buf, '/');
     return strcmp(b ? b + 1 : buf, name) == 0;
+}
+
+/* Is the client on connection 'scoid' a root process running 'name'? (QNX client credentials) */
+static inline int htp_client_is(int scoid, pid_t pid, const char *name, uid_t *euid)
+{
+    struct _client_info ci;
+    if (ConnectClientInfo(scoid, &ci, 0) == -1)
+        return 0;
+    if (euid)
+        *euid = ci.cred.euid;
+    return ci.cred.euid == 0 && htp_exe_is(pid, name);
 }
 
 /* ---- logging: a preallocated ring per producing thread, written out by a low-priority thread,
@@ -166,10 +246,17 @@ static inline void *htp_logger_main(void *arg)
 {
     htp_logger_t *lg = arg;
     struct timespec ts = {0, 50000000};
+    unsigned seen[4] = {0, 0, 0, 0};
     htp_prio(HTP_PRIO_LOG);
     for (;;) {
-        for (int i = 0; i < lg->n; i++)
+        for (int i = 0; i < lg->n; i++) {
             htp_drain(lg->rings[i], lg->f);
+            unsigned d = atomic_load(&lg->rings[i]->dropped);
+            if (d != seen[i]) { /* lines lost because the ring was full: say so, with the running total */
+                fprintf(lg->f, "%.3f LOGDROP ring=%d dropped=%u\n", htp_ms(htp_now_ns()), i, d);
+                seen[i] = d;
+            }
+        }
         fflush(lg->f);
         nanosleep(&ts, NULL);
     }
@@ -180,7 +267,7 @@ static inline int htp_logger_start(htp_logger_t *lg, const char *path)
 {
     pthread_t th;
     pthread_attr_t a;
-    lg->f = fopen(path, "w");
+    lg->f = fopen(path, "a");
     if (!lg->f)
         return -1;
     pthread_attr_init(&a);

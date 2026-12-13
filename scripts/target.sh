@@ -17,11 +17,13 @@ HERE=$(cd "$(dirname "$0")/.." && pwd)
 case "$1" in
 deploy)
     [ -f "$HTP_KEYFILE" ] || { echo "set HTP_KEYFILE to the pairing key (see scripts/keygen.py)"; exit 2; }
-    ssh $O -p "$P" root@"$H" "mkdir -p $D && chmod 700 $D"
+    # stop a running copy first: QNX will not overwrite the program file of a running process
+    ssh $O -p "$P" root@"$H" "mkdir -p $D && chmod 700 $D && if [ -f $D/stop.sh ]; then sh $D/stop.sh; sleep 1; fi"
     scp -O $O -P "$P" "$HERE"/out/htp-car "$HERE"/out/htp-supervisor "$HERE"/out/htp-verifier \
-        "$HERE"/out/htp-gateway "$HERE"/target/run.sh "$HERE"/target/stop.sh root@"$H":$D/
+        "$HERE"/out/htp-gateway "$HERE"/out/htp-keeper "$HERE"/out/htp-attack "$HERE"/web/phone.html \
+        "$HERE"/target/run.sh "$HERE"/target/stop.sh "$HERE"/target/restart-supervisor.sh root@"$H":$D/
     scp -O $O -P "$P" "$HTP_KEYFILE" root@"$H":$D/key.hex
-    ssh $O -p "$P" root@"$H" "chmod 600 $D/key.hex && chmod 755 $D/htp-* $D/run.sh $D/stop.sh"
+    ssh $O -p "$P" root@"$H" "chmod 600 $D/key.hex && chmod 755 $D/htp-* $D/*.sh"
     ;;
 start) ssh $O -p "$P" root@"$H" "sh $D/run.sh $D ${HTP_PORT:-4140}" ;;
 stop) ssh $O -p "$P" root@"$H" "sh $D/stop.sh" ;;

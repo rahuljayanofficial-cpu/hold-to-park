@@ -17,7 +17,69 @@
 #define BUF       4096
 
 static int g_ver = -1;
-static _Atomic int g_conns;
+static _Atomic int g_conns, g_delay_ms;
+static char *g_page;
+static size_t g_page_len;
+static const htp_car_pub_t *g_car;
+static const htp_sup_pub_t *g_sup;
+static const htp_ver_pub_t *g_vpub;
+
+/* fault injection for the test bench: HTP_GW_DIR/fault holds "delay N" (ms) or nothing */
+static void *fault_main(void *arg)
+{
+    (void)arg;
+    int last = 0;
+    for (;;) {
+        int d = 0;
+        FILE *f = fopen(HTP_GW_DIR "/fault", "r");
+        if (f) {
+            if (fscanf(f, "delay %d", &d) != 1)
+                d = 0;
+            fclose(f);
+        }
+        if (d != last) {
+            printf("fault: token delay now %d ms\n", d);
+            fflush(stdout);
+            last = d;
+        }
+        atomic_store(&g_delay_ms, d);
+        usleep(200000);
+    }
+    return NULL;
+}
+
+static int state_json(char *out, size_t n)
+{
+    static const char *names[] = {"IDLE", "CREEP", "LATCHED", "PARKED", "BLOCKED"};
+    htp_car_pub_t c;
+    htp_sup_pub_t s;
+    htp_ver_pub_t v;
+    if (!g_car)
+        g_car = htp_shm(HTP_SHM_CAR, sizeof c, 0);
+    if (!g_sup)
+        g_sup = htp_shm(HTP_SHM_SUP, sizeof s, 0);
+    if (!g_vpub)
+        g_vpub = htp_shm(HTP_SHM_VER, sizeof v, 0);
+    if (!g_car || !g_sup || !g_vpub || htp_pub_read(g_car, &c, sizeof c) || htp_pub_read(g_sup, &s, sizeof s) ||
+        htp_pub_read(g_vpub, &v, sizeof v))
+        return -1;
+    s.event[sizeof s.event - 1] = 0;
+    for (char *p = s.event; *p; p++)
+        if (*p == '"' || *p == '\\' || (unsigned char)*p < 32)
+            *p = ' ';
+    return snprintf(out, n,
+                    "{\"x\":%d,\"v\":%d,\"gap\":%d,\"box\":%d,\"car_flags\":%u,\"state\":\"%s\",\"grant_left\":%d,"
+                    "\"grants\":%u,\"brakes\":%u,\"stops\":%u,\"margin\":%.1f,\"brake_to_stop\":%.1f,"
+                    "\"stop_dist\":%d,\"event\":\"%s\",\"granted\":%u,\"forged\":%u,\"replay\":%u,"
+                    "\"out_of_order\":%u,\"stale\":%u,\"unknown\":%u,\"malformed\":%u,\"park_mm\":%d,"
+                    "\"wall_mm\":%d,\"delay\":%d}",
+                    c.x_mm, c.v_mms, c.gap_mm, c.box_mm, c.flags,
+                    s.state >= 0 && s.state < 5 ? names[s.state] : "?", s.grant_left_ms, s.grants, s.brakes,
+                    s.stops, s.last_margin_ms, s.last_brake_to_stop_ms, s.last_stop_dist_mm, s.event,
+                    v.count[HTP_V_GRANTED], v.count[HTP_V_FORGED], v.count[HTP_V_REPLAY], v.count[HTP_V_ORDER],
+                    v.count[HTP_V_STALE], v.count[HTP_V_UNKNOWN], v.count[HTP_V_MALFORMED], HTP_PARK_MM,
+                    HTP_WALL_MM, atomic_load(&g_delay_ms));
+}
 
 static const char *find(const char *hay, size_t n, const char *needle)
 {
@@ -92,14 +154,25 @@ static int handle(int fd, const char *method, const char *path, const char *body
         t.type = HTP_MSG_TOKEN;
         t.nonce_id = id;
         t.seq = seq;
+        int d = atomic_load(&g_delay_ms);
+        if (d > 0) /* test bench: a sluggish or malicious gateway holding tokens back */
+            usleep((useconds_t)d * 1000);
         if (MsgSend(g_ver, &t, sizeof t, &r, sizeof r) == -1)
             return json(fd, 503, "{\"ok\":0,\"why\":\"verifier unreachable\"}");
         r.why[sizeof r.why - 1] = 0;
         snprintf(out, sizeof out, "{\"ok\":%d,\"why\":\"%s\"}", r.ok ? 1 : 0, r.why);
         return json(fd, 200, out);
     }
-    if (!strcmp(method, "GET") && !strcmp(path, "/")) {
-        const char *s = "Hold to Park gateway: GET /c for a nonce, POST /t with seq,id,mac\n";
+    if (!strcmp(method, "GET") && !strcmp(path, "/state")) {
+        char st[1024];
+        if (state_json(st, sizeof st) < 0)
+            return json(fd, 503, "{\"error\":\"no state yet\"}");
+        return json(fd, 200, st);
+    }
+    if (!strcmp(method, "GET") && (!strcmp(path, "/") || !strncmp(path, "/?", 2))) {
+        if (g_page)
+            return respond(fd, 200, "text/html; charset=utf-8", g_page, g_page_len);
+        const char *s = "Hold to Park gateway: GET /c for a nonce, POST /t with seq,id,mac, GET /state\n";
         return respond(fd, 200, "text/plain", s, strlen(s));
     }
     return json(fd, 404, "{\"error\":\"not found\"}");
@@ -174,7 +247,22 @@ int main(int argc, char **argv)
         perror("gateway: socket");
         return 1;
     }
-    printf("gateway listening on port %d, priority %d\n", port, HTP_PRIO_GATEWAY);
+    FILE *pf = fopen(HTP_GW_DIR "/phone.html", "r");
+    if (pf) {
+        fseek(pf, 0, SEEK_END);
+        long n = ftell(pf);
+        fseek(pf, 0, SEEK_SET);
+        g_page = n > 0 ? malloc((size_t)n) : NULL;
+        if (g_page && fread(g_page, 1, (size_t)n, pf) == (size_t)n)
+            g_page_len = (size_t)n;
+        else
+            g_page = NULL;
+        fclose(pf);
+    }
+    pthread_t fth;
+    pthread_create(&fth, NULL, fault_main, NULL);
+    printf("gateway listening on port %d, priority %d, uid %d, page %zu bytes\n", port, HTP_PRIO_GATEWAY,
+           (int)getuid(), g_page_len);
     fflush(stdout);
     pthread_attr_t at;
     pthread_attr_init(&at);

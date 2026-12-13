@@ -24,10 +24,13 @@ static int g_rnd = -1, g_sup = -1;
 static htp_ring_t g_ring;
 static htp_logger_t g_lg;
 
-enum { R_GRANTED, R_FORGED, R_REPLAY, R_ORDER, R_STALE, R_UNKNOWN, R_MALFORMED, R_NOSUP, R_N };
+enum { R_GRANTED = HTP_V_GRANTED, R_FORGED = HTP_V_FORGED, R_REPLAY = HTP_V_REPLAY, R_ORDER = HTP_V_ORDER,
+       R_STALE = HTP_V_STALE, R_UNKNOWN = HTP_V_UNKNOWN, R_MALFORMED = HTP_V_MALFORMED, R_NOSUP = HTP_V_NOSUP,
+       R_N = HTP_V_N };
 static const char *why_name[R_N] = {"granted", "forged", "replay", "out-of-order", "stale", "unknown-nonce",
                                     "malformed", "no-supervisor"};
 static unsigned g_count[R_N];
+static htp_ver_pub_t *g_pub;
 
 typedef union {
     uint16_t type;
@@ -109,8 +112,9 @@ int main(int argc, char **argv)
     }
     g_rnd = open("/dev/urandom", O_RDONLY);
     name_attach_t *att = name_attach(NULL, HTP_NAME_VER, 0);
-    if (g_rnd == -1 || !att) {
-        perror("verifier: urandom/name_attach");
+    g_pub = htp_shm(HTP_SHM_VER, sizeof *g_pub, 1);
+    if (g_rnd == -1 || !att || !g_pub) {
+        perror("verifier: urandom/name_attach/shm");
         return 1;
     }
     g_lg.rings[0] = &g_ring;
@@ -178,10 +182,18 @@ int main(int argc, char **argv)
             s->used = 1;
             g_last_seq = m.tk.seq;
             htp_grant_t g = {HTP_MSG_GRANT, 0, m.tk.nonce_id, m.tk.seq, s->issue_ns, now};
-            if (MsgSend(g_sup, &g, sizeof g, NULL, 0) == -1)
+            if (MsgSend(g_sup, &g, sizeof g, NULL, 0) == -1) {
+                /* the supervisor may have restarted: reconnect once; the grant is lost either way, never late */
+                ConnectDetach(g_sup);
+                g_sup = name_open(HTP_NAME_SUP, 0);
+                htp_log(&g_ring, "SUPERVISOR %s", g_sup == -1 ? "unreachable" : "reconnected");
                 r = R_NOSUP;
+            }
         }
         g_count[r]++;
+        HTP_PUB_BEGIN(g_pub);
+        memcpy(g_pub->count, g_count, sizeof g_count);
+        HTP_PUB_END(g_pub);
         if (r == R_GRANTED)
             htp_log(&g_ring, "TOKEN seq=%llu id=%u age_ms=%.1f -> granted (granted=%u)",
                     (unsigned long long)m.tk.seq, m.tk.nonce_id, s ? htp_ms(now - s->issue_ns) : -1.0,

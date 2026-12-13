@@ -2,7 +2,7 @@
 """Hold to Park: the phone, as a script (standard library only).
 
 While the button is held, the phone asks the car for a fresh nonce and answers it with a signed
-token, every 100 ms:  GET /c -> {"id", "nonce"};  POST /t "seq,id,mac"
+token, every 80 ms:  GET /c -> {"id", "nonce"};  POST /t "seq,id,mac"
 mac = HMAC-SHA256(key, "HTP1" | seq (8 bytes LE) | id (4 bytes LE) | nonce (16 bytes))
 
 Usage:
@@ -21,15 +21,16 @@ import struct
 import sys
 import time
 
-PERIOD = 0.100
+PERIOD = 0.080
 
 
 class Phone:
-    def __init__(self, host, port, key):
+    def __init__(self, host, port, key, seq=None):
         self.host, self.port, self.key = host, port, key
         self.conn = None
-        self.seq = int(time.time() * 1000) * 1000  # strictly increasing across runs
+        self.seq = int(time.time() * 1000) * 1000 if seq is None else seq  # strictly increasing
         self.last = None
+        self.stop = False
         self.results = collections.Counter()
 
     def _req(self, method, path, body=None):
@@ -72,9 +73,12 @@ class Phone:
         return r
 
     def hold(self, seconds, skip=(), hooks=None):
-        """Hold the button: one token per 100 ms. 'skip' lists token numbers that are lost."""
+        """Hold the button: one token per 80 ms. 'skip' lists token numbers that are lost."""
         start, n = time.perf_counter(), int(round(seconds / PERIOD))
+        self.stop = False
         for i in range(n):
+            if self.stop:
+                break
             delay = start + i * PERIOD - time.perf_counter()
             if delay > 0:
                 time.sleep(delay)
